@@ -166,7 +166,8 @@ function ProjectCard({ project, index }) {
         whileHover={{ y: -4 }}
         className={`glass-card p-6 flex flex-col gap-4 cursor-pointer
           border border-transparent transition-all duration-200 ${c.border}
-          ${project.featured ? 'shadow-lg' : ''}`}
+          ${project.featured ? 'shadow-lg' : ''}
+          ${project.wide ? 'md:col-span-2' : ''}`}
         onClick={() => setModalOpen(true)}
         tabIndex={0}
         onKeyDown={(e) => e.key === 'Enter' && setModalOpen(true)}
