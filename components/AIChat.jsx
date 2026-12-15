@@ -2,16 +2,35 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { MessageSquare, X, Send, Bot, User, Sparkles } from 'lucide-react';
-import { chatResponses, chatFallback } from '@/lib/data';
+import { answer, REMOTE_ENABLED } from '@/lib/chatEngine';
 
-// ── Lightweight markdown renderer for bold (**text**) in chat responses
+// ── Lightweight markdown renderer: **bold** and [label](href) links
 function ChatMarkdown({ text }) {
-  const parts = text.split(/(\*\*[^*]+\*\*)/g);
+  const parts = text.split(/(\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\))/g);
   return (
     <span>
       {parts.map((part, i) => {
-        if (part.startsWith('**') && part.endsWith('**')) {
-          return <strong key={i} className="font-semibold text-cyan-400">{part.slice(2, -2)}</strong>;
+        const bold = part.startsWith('**') && part.endsWith('**');
+        const inner = bold ? part.slice(2, -2) : part;
+
+        // A link may be wrapped in bold (**[label](href)**), so check the
+        // unwrapped text too rather than letting the bold branch swallow it.
+        const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(inner);
+        if (link) {
+          return (
+            <a
+              key={i}
+              href={link[2]}
+              className={`text-cyan-400 underline underline-offset-2 hover:text-cyan-300 ${
+                bold ? 'font-semibold' : ''
+              }`}
+            >
+              {link[1]}
+            </a>
+          );
+        }
+        if (bold) {
+          return <strong key={i} className="font-semibold text-cyan-400">{inner}</strong>;
         }
         return part;
       })}
@@ -19,38 +38,10 @@ function ChatMarkdown({ text }) {
   );
 }
 
-// ── Simulate LLM streaming response
-function useStreamText(targetText, enabled) {
-  const [displayed, setDisplayed] = useState('');
-
-  useEffect(() => {
-    if (!enabled) return;
-    setDisplayed('');
-    let i = 0;
-    const interval = setInterval(() => {
-      i += 2; // 2 chars per tick for speed
-      setDisplayed(targetText.slice(0, i));
-      if (i >= targetText.length) clearInterval(interval);
-    }, 14);
-    return () => clearInterval(interval);
-  }, [targetText, enabled]);
-
-  return displayed;
-}
-
-// ── Match a user query to the best response
-function getResponse(query) {
-  const lower = query.toLowerCase();
-  for (const { patterns, response } of chatResponses) {
-    if (patterns.some((p) => lower.includes(p))) return response;
-  }
-  return chatFallback;
-}
-
 // ── Suggested starter questions
 const SUGGESTIONS = [
-  'What LLM projects has Kasi built?',
-  'Tell me about his FastAPI experience.',
+  'Tell me about your LangGraph work.',
+  'How does the million-row demo stay fast?',
   'What data pipelines has he worked on?',
   'What are his top skills?',
 ];
@@ -58,21 +49,11 @@ const SUGGESTIONS = [
 // ── Single message bubble
 function MessageBubble({ msg, onStream }) {
   const isBot = msg.role === 'bot';
-  const [streaming, setStreaming] = useState(msg.streaming ?? false);
-  const streamedText = useStreamText(msg.content, streaming);
-  const onStreamRef = useRef(onStream);
+  const streaming = Boolean(msg.streaming);
 
   useEffect(() => {
-    onStreamRef.current = onStream;
-  }, [onStream]);
-
-  useEffect(() => {
-    if (streaming && streamedText === msg.content) setStreaming(false);
-    // Notify parent to scroll on every streamed character
-    if (streaming) onStreamRef.current?.();
-  }, [streamedText, msg.content, streaming]);
-
-  const displayText = streaming ? streamedText : msg.content;
+    if (streaming) onStream?.();
+  }, [msg.content, streaming, onStream]);
 
   return (
     <motion.div
@@ -95,11 +76,11 @@ function MessageBubble({ msg, onStream }) {
         }`}>
         {isBot ? (
           <>
-            <ChatMarkdown text={displayText} />
+            <ChatMarkdown text={msg.content} />
             {streaming && <span className="ml-0.5 inline-block w-1 h-3 bg-cyan-400 animate-pulse" />}
           </>
         ) : (
-          displayText
+          msg.content
         )}
       </div>
     </motion.div>
@@ -135,13 +116,20 @@ export default function AIChat() {
     {
       id: 0,
       role: 'bot',
-      content: "Hi! I'm a demo assistant for Kasi's portfolio. Ask me anything about his experience, projects, or skills — or try one of the suggestions below!",
+      content:
+        "Hi! I answer from Kasi's portfolio — his experience, projects, skills, and his writing on data platform architecture. Ask away, or try a suggestion below.",
       streaming: false,
     },
   ]);
   const [input, setInput] = useState('');
   const [thinking, setThinking] = useState(false);
+  const messagesRef = useRef(messages);
   const endRef = useRef(null);
+
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
   const scrollToBottom = useCallback(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, []);
@@ -151,7 +139,7 @@ export default function AIChat() {
     scrollToBottom();
   }, [messages, thinking, scrollToBottom]);
 
-  const sendMessage = (text) => {
+  const sendMessage = async (text) => {
     const q = text.trim();
     if (!q || thinking) return;
 
@@ -160,18 +148,37 @@ export default function AIChat() {
     setInput('');
     setThinking(true);
 
-    // Simulate LLM latency
-    const delay = 500 + Math.random() * 600;
-    setTimeout(() => {
-      const botMsg = {
-        id: Date.now() + 1,
-        role: 'bot',
-        content: getResponse(q),
-        streaming: true,
-      };
-      setMessages((m) => [...m, botMsg]);
+    const botId = Date.now() + 1;
+    setMessages((m) => [...m, { id: botId, role: 'bot', content: '', streaming: true }]);
+
+    try {
+      const history = [...messagesRef.current, userMsg]
+        .filter((m) => m.id !== 0)
+        .slice(-6)
+        .map((m) => ({
+          role: m.role === 'bot' ? 'assistant' : 'user',
+          content: m.content,
+        }));
+
+      // Resolves locally unless a proxy endpoint is configured; either way this
+      // never throws and always returns usable text.
+      const { text } = await answer(q, history);
+
+      // Type the answer out rather than dumping it — the pause reads as
+      // consideration, and it gives long answers a moment to be scanned.
+      for (let i = 2; i <= text.length; i += 4) {
+        setMessages((m) =>
+          m.map((msg) => (msg.id === botId ? { ...msg, content: text.slice(0, i), streaming: true } : msg))
+        );
+        await new Promise((resolve) => setTimeout(resolve, 6));
+      }
+
+      setMessages((m) =>
+        m.map((msg) => (msg.id === botId ? { ...msg, content: text, streaming: false } : msg))
+      );
+    } finally {
       setThinking(false);
-    }, delay);
+    }
   };
 
   const handleSubmit = (e) => {
@@ -184,8 +191,9 @@ export default function AIChat() {
       {/* ── Floating button ── */}
       <motion.button
         onClick={() => setOpen((v) => !v)}
-        className={`fixed bottom-6 right-6 z-50 w-14 h-14 rounded-2xl shadow-2xl
-          flex items-center justify-center transition-all duration-200
+        className={`fixed bottom-6 right-6 z-50 rounded-2xl shadow-2xl
+          flex items-center gap-2.5 transition-all duration-200
+          px-4 h-14 max-w-[calc(100vw-2rem)]
           ${open
             ? 'bg-slate-700 dark:bg-slate-600 text-white shadow-none'
             : 'bg-gradient-to-br from-cyan-500 to-blue-500 text-white shadow-cyan-500/30 hover:shadow-cyan-500/50'
@@ -201,11 +209,15 @@ export default function AIChat() {
             animate={{ opacity: 1, rotate: 0, scale: 1 }}
             exit={{ opacity: 0, rotate: 20, scale: 0.7 }}
             transition={{ duration: 0.15 }}
-            className="absolute"
+            className="shrink-0"
           >
-            {open ? <X size={22} /> : <MessageSquare size={22} />}
+            {open ? <X size={20} /> : <MessageSquare size={20} />}
           </motion.span>
         </AnimatePresence>
+
+        <span className="text-xs sm:text-sm font-semibold leading-tight text-left">
+          {open ? 'Close chat' : 'Ask me about my LangGraph work'}
+        </span>
 
         {/* Notification dot when closed */}
         {!open && (
@@ -233,7 +245,9 @@ export default function AIChat() {
               </div>
               <div>
                 <p className="text-sm font-semibold text-slate-900 dark:text-white">Ask about Kasi</p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-500">Demo AI · Powered by mock LLM</p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-500">
+                  {REMOTE_ENABLED ? 'Live · grounded in portfolio data' : 'Instant · works offline'}
+                </p>
               </div>
             </div>
 
