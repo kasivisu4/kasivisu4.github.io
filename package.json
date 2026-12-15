@@ -37,7 +37,7 @@
     "prebuild": "node scripts/copy-duckdb-assets.mjs",
     "build": "next build",
     "start": "next start",
-    "predeploy": "next build",
+    "predeploy": "npm run build",
     "deploy": "gh-pages -d out --dotfiles"
   },
   "devDependencies": {
